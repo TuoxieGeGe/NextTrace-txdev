@@ -5,8 +5,10 @@
 ## 一键运行（在 Linux VPS 的 root SSH 中）
 
 ```sh
-curl -fsSL "https://raw.githubusercontent.com/TuoxieGeGe/NextTrace-txdev/main/run.sh?t=$(date +%s)" -o /tmp/nexttrace-txdev.sh && sh /tmp/nexttrace-txdev.sh
+curl -fsSL https://raw.githubusercontent.com/TuoxieGeGe/NextTrace-txdev/b9a0afde7d80364f69ecb741f6d01d88981a44bf/run.sh -o /tmp/nexttrace-txdev.sh && sh /tmp/nexttrace-txdev.sh
 ```
+
+命令固定到当前已发布的双协议脚本提交，避免 CDN 返回旧版本。
 
 只测 IPv4 或 IPv6：`sh /tmp/nexttrace-txdev.sh --v4` / `--v6`。
 只测单协议：`sh /tmp/nexttrace-txdev.sh --tcp` / `--icmp`，可与 `--v4` 或 `--v6` 组合。
