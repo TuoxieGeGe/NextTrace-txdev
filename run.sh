@@ -1,5 +1,5 @@
 #!/bin/sh
-# NextTrace-txdev: TCP return-path diagnostics. No service or firewall changes.
+# NextTrace-txdev: TCP + ICMP return-path diagnostics. No service or firewall changes.
 set -eu
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 if [ "${1:-}" != "--self-test" ]; then
@@ -44,12 +44,12 @@ import subprocess
 import time
 
 TARGETS = [
-    ("移动", 4, "111.1.166.71", 443),
-    ("电信", 4, "115.231.176.109", 443),
-    ("联通", 4, "221.12.61.51", 80),
-    ("移动", 6, "2409:8c28:2808:48:40::13", 443),
-    ("电信", 6, "240e:f7:a062:3:8000:0:b00:6", 443),
-    ("联通", 6, "2408:8740:d4fc:338::1b", 443),
+    ("宁波移动", 4, "111.1.166.71", 443),
+    ("宁波电信", 4, "115.231.176.109", 443),
+    ("宁波联通", 4, "221.12.61.51", 80),
+    ("宁波移动", 6, "2409:8c28:2808:48:40::13", 443),
+    ("杭州电信", 6, "240e:f7:a062:3:8000:0:b00:6", 443),
+    ("宁波联通", 6, "2408:8740:d4fc:338::1b", 443),
 ]
 ASN_NAMES = {
     "58807":"CMIN2", "58453":"CMI", "9808":"CMNET", "56041":"浙江移动",
@@ -176,11 +176,16 @@ def tcp_probe(ip,port):
     if failed: msg+=f"，失败{failed}次"
     return msg
 
-def run_nexttrace(ver,ip,port,helptext):
-    cmd=["nexttrace",f"-{ver}","-T","-p",str(port),"-j","-M","-n","-q","3","-m","30"]
+def trace_command(ver,ip,port,helptext,protocol):
+    cmd=["nexttrace",f"-{ver}"]
+    if protocol=="TCP": cmd+=["-T","-p",str(port)]
+    cmd+=["-j","-M","-n","-q","3","-m","30"]
     if "--traceroute" in helptext: cmd+=["--traceroute"]
     if "--timeout" in helptext: cmd+=["--timeout","2000"]
-    cmd+=[ip]
+    return cmd+[ip]
+
+def run_nexttrace(ver,ip,port,helptext,protocol):
+    cmd=trace_command(ver,ip,port,helptext,protocol)
     p=subprocess.run(cmd,capture_output=True,text=True,errors="replace",timeout=105)
     try: return parse_json(p.stdout)
     except ValueError as e:
@@ -188,40 +193,64 @@ def run_nexttrace(ver,ip,port,helptext):
         detail=lines[-1][:180] if lines else f"退出码 {p.returncode}"
         raise RuntimeError(str(e)+"："+detail) from None
 
+def combined_verdict(results):
+    evidence={k:v[1] for k,v in results.items()
+              if v and v[1] not in ("中间骨干证据不足","未识别到已知国内骨干")}
+    if len(evidence)==2:
+        if evidence["TCP"]==evidence["ICMP"]:
+            return "两种协议均观察到 "+evidence["ICMP"]
+        return "两种协议观测结果不同，分别以上方为准，不拼接线路"
+    if evidence:
+        protocol,verdict=next(iter(evidence.items()))
+        return f"采用 {protocol} 可见骨干：{verdict}；另一协议缺少骨干证据"
+    return "没有充分骨干证据，不能判断实际回程"
+
 def main():
-    p=argparse.ArgumentParser(description="NextTrace-txdev 宁波三网双栈 TCP 回程测试")
+    p=argparse.ArgumentParser(description="NextTrace-txdev 三网双栈 ICMP + TCP 回程测试")
     group=p.add_mutually_exclusive_group()
     group.add_argument("--v4",action="store_true")
     group.add_argument("--v6",action="store_true")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--tcp",action="store_true",help="仅 TCP")
+    mode.add_argument("--icmp",action="store_true",help="仅 ICMP")
     p.add_argument("--detail",action="store_true",help="展开每跳 IP/ASN/地理位置")
     p.add_argument("--self-test",action="store_true",help=argparse.SUPPRESS)
     args=p.parse_args()
     if args.self_test:
         self_test(); return
+    protocols=["TCP"] if args.tcp else ["ICMP"] if args.icmp else ["ICMP","TCP"]
     try:
         h=subprocess.run(["nexttrace","--help"],capture_output=True,text=True,timeout=10)
         helptext=h.stdout+h.stderr
     except Exception: helptext=""
-    print("=== NextTrace-txdev · 宁波三网回程（TCP） ===",flush=True)
+    print("=== NextTrace-txdev · 三网回程（"+" + ".join(protocols)+"） ===",flush=True)
     for carrier,ver,ip,port in TARGETS:
         if args.v4 and ver!=4 or args.v6 and ver!=6: continue
         addr=f"[{ip}]:{port}" if ver==6 else f"{ip}:{port}"
-        print(f"宁波{carrier} IPv{ver} | {addr}",flush=True)
+        print(f"{carrier} IPv{ver} | {addr}",flush=True)
         if not route_exists(ip,port):
             print("  本机无可用路由，跳过该目标",flush=True)
             continue
-        tcp=tcp_probe(ip,port)
-        try:
-            d=run_nexttrace(ver,ip,port,helptext)
-            status,verdict,lines,places,replied,total,details=summarize(d,ip)
-            print(f"  {tcp} | {status} | {replied}/{total} 跳有回应")
-            print("  判定："+verdict+"；线路："+" → ".join(lines))
-            print("  位置："+" → ".join(places),flush=True)
-            if args.detail:
-                print(*details,sep="\n",flush=True)
-        except (RuntimeError,ValueError,OSError,subprocess.TimeoutExpired) as e:
-            print(f"  {tcp} | 路由追踪失败：{e}",flush=True)
-    print("注：* 为该跳无回应，不是目标丢包；线路标签仅代表观察到的骨干，不证明 GIA/GT 等产品等级。")
+        results={}
+        for protocol in protocols:
+            prefix=protocol if protocol=="ICMP" else tcp_probe(ip,port)
+            try:
+                d=run_nexttrace(ver,ip,port,helptext,protocol)
+                r=summarize(d,ip)
+                results[protocol]=r
+                status,verdict,lines,places,replied,total,details=r
+                print(f"  {prefix} | {status} | {replied}/{total} 跳有回应 | {verdict}",flush=True)
+                print("    线路："+" → ".join(lines)+"；位置："+" → ".join(places),flush=True)
+                if protocol=="TCP" and total==1 and replied==1:
+                    print("    TCP 仅一跳回应，可能存在本地代答，不能据此确认真实路径。",flush=True)
+                if args.detail:
+                    print(*details,sep="\n",flush=True)
+            except (RuntimeError,ValueError,OSError,subprocess.TimeoutExpired) as e:
+                results[protocol]=None
+                print(f"  {prefix} | 路由追踪失败：{e}",flush=True)
+        if len(protocols)==2:
+            print("  综合："+combined_verdict(results),flush=True)
+    print("注：探测点名称沿用面板；地理标注不保证实际机房。* 为该跳无回应，不是目标丢包；骨干标签不证明 GIA/GT 产品等级。")
 
 def self_test():
     def hop(ip,asn,city):
@@ -238,9 +267,17 @@ def self_test():
     x={"Hops":[[hop("240e:f7:a062:3:8000:0:b00:6","136188","宁波")]],"StopReason":{"reason":"unreachable","hop":1}}
     assert summarize(x,"240e:f7:a062:3:8000:0:b00:6")[0]=="收到不可达响应"
     assert parse_json("preamble\n"+json.dumps(x))==x
-    assert len(TARGETS)==6 and [t[0] for t in TARGETS]==["移动","电信","联通"]*2
+    assert len(TARGETS)==6 and [t[0] for t in TARGETS]==["宁波移动","宁波电信","宁波联通","宁波移动","杭州电信","宁波联通"]
     assert TARGETS[4][2].startswith("240e") and TARGETS[5][2].startswith("2408")
-    print("Self-test: 7 checks passed")
+    icmp_cmd=trace_command(6,TARGETS[4][2],443,"--traceroute --timeout","ICMP")
+    tcp_cmd=trace_command(4,TARGETS[2][2],80,"--traceroute --timeout","TCP")
+    assert "-T" not in icmp_cmd and "-p" not in icmp_cmd and "-6" in icmp_cmd
+    assert tcp_cmd[tcp_cmd.index("-p")+1]=="80" and "-T" in tcp_cmd and "-4" in tcp_cmd
+    assert "采用 ICMP" in combined_verdict({"ICMP":("到达目标","CN2"),"TCP":("到达目标","中间骨干证据不足")})
+    assert "观测结果不同" in combined_verdict({"ICMP":("到达目标","CN2"),"TCP":("到达目标","163")})
+    assert "均观察到" in combined_verdict({"ICMP":("到达目标","CMI"),"TCP":("到达目标","CMI")})
+    assert "没有充分" in combined_verdict({"ICMP":None,"TCP":("到达目标","中间骨干证据不足")})
+    print("Self-test: 13 checks passed")
 
 if __name__=="__main__":
     main()
