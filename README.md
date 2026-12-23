@@ -5,10 +5,10 @@
 ## 一键运行（在 Linux VPS 的 root SSH 中）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/TuoxieGeGe/NextTrace-txdev/b9a0afde7d80364f69ecb741f6d01d88981a44bf/run.sh -o /tmp/nexttrace-txdev.sh && sh /tmp/nexttrace-txdev.sh
+curl -fsSL https://raw.githubusercontent.com/TuoxieGeGe/NextTrace-txdev/47b4573e87f032d1600535631d365328161b7c06/run.sh -o /tmp/nexttrace-txdev.sh && sh /tmp/nexttrace-txdev.sh
 ```
 
-命令固定到当前已发布的双协议脚本提交，避免 CDN 返回旧版本。
+命令固定到当前已发布的双协议简洁展示版，避免 CDN 返回旧版本。
 
 只测 IPv4 或 IPv6：`sh /tmp/nexttrace-txdev.sh --v4` / `--v6`。
 只测单协议：`sh /tmp/nexttrace-txdev.sh --tcp` / `--icmp`，可与 `--v4` 或 `--v6` 组合。
@@ -25,6 +25,8 @@ curl -fsSL https://raw.githubusercontent.com/TuoxieGeGe/NextTrace-txdev/b9a0afde
 IPv6 电信显示名为杭州电信（面板名称）；其实际地理归属以路由标注为准，不保证真实机房位置。IPv6 按实际 ASN 归类。ICMP 使用同样的六个 IP，不需要端口。
 
 ## 输出内容
+
+默认按 IPv4/IPv6 分区，每个目标以清晰的独立区块显示：先显示连通性，再显示可信的骨干、精简线路与城市路径。两协议观测路径不同时分别显示。省略重复的 ASN 括号和位置文字，未知跳以 `…` 标记；完整信息用 `--detail` 查看。
 
 - TCP 建连成功次数与平均耗时（3 次，非 ICMP 丢包率）。
 - ICMP 与 TCP 的目标到达状态、可见跳数、骨干串、ASN 线路、经过位置分别输出。
