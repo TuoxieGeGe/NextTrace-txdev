@@ -39,6 +39,8 @@ import ipaddress
 import json
 import re
 import socket
+import shutil
+import unicodedata
 import statistics
 import subprocess
 import time
@@ -205,6 +207,65 @@ def combined_verdict(results):
         return f"采用 {protocol} 可见骨干：{verdict}；另一协议缺少骨干证据"
     return "没有充分骨干证据，不能判断实际回程"
 
+def has_evidence(result):
+    return bool(result and result[1] not in ("中间骨干证据不足","未识别到已知国内骨干"))
+
+def short_place(value):
+    if value in ("*","位置未知"): return "…"
+    parts=value.split()
+    if not parts: return "…"
+    last=re.sub(r"(市|省)$","",parts[-1])
+    if len(parts)>1 and parts[0] not in ("中国","China") and last!=parts[0]:
+        return parts[0]+"·"+last
+    return last
+
+def compact_path(groups,geo=False):
+    path=[]
+    for group in groups:
+        values=[]
+        for item in group.split(" / "):
+            if geo:
+                val=short_place(item)
+            elif item in ("*","ASN未知","私网"):
+                val="…"
+            else:
+                val=re.sub(r"\(AS\d+\)$","",item)
+            values.append(val)
+        append(path," / ".join(unique(values)))
+    return path
+
+def display_width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in ("W","F") else 1 for c in s)
+
+def print_path(label,groups):
+    width=min(100,max(56,shutil.get_terminal_size((88,24)).columns))
+    line="  "+label+"："
+    indent=" "*display_width(line)
+    for i,item in enumerate(groups or ["未知"]):
+        piece=(" → " if i else "")+item
+        if i and display_width(line+piece)>width:
+            print(line)
+            line=indent+"→ "+item
+        else:
+            line+=piece
+    print(line,flush=True)
+
+def route_summary(results):
+    observed=[(k,r) for k,r in results.items() if has_evidence(r)]
+    if not observed:
+        print("  回程：证据不足（请用 --detail 查看原始跳数）",flush=True)
+        return
+    if len(observed)==2:
+        a,b=observed[0][1],observed[1][1]
+        if (a[1],compact_path(a[2]),compact_path(a[3],True)) == (b[1],compact_path(b[2]),compact_path(b[3],True)):
+            observed=[("ICMP/TCP",a)]
+        else:
+            print("  回程：两种协议观测路径不同",flush=True)
+    for protocol,r in observed:
+        print("  骨干 ["+protocol+"]："+r[1],flush=True)
+        print_path("线路",compact_path(r[2]))
+        print_path("位置",compact_path(r[3],True))
+
 def main():
     p=argparse.ArgumentParser(description="NextTrace-txdev 三网双栈 ICMP + TCP 回程测试")
     group=p.add_mutually_exclusive_group()
@@ -223,34 +284,40 @@ def main():
         h=subprocess.run(["nexttrace","--help"],capture_output=True,text=True,timeout=10)
         helptext=h.stdout+h.stderr
     except Exception: helptext=""
-    print("=== NextTrace-txdev · 三网回程（"+" + ".join(protocols)+"） ===",flush=True)
+    print("\nNextTrace-txdev  |  "+" + ".join(protocols),flush=True)
+    last_ver=None
     for carrier,ver,ip,port in TARGETS:
         if args.v4 and ver!=4 or args.v6 and ver!=6: continue
+        if ver!=last_ver:
+            print("\n════════════ IPv"+str(ver)+" ════════════",flush=True)
+            last_ver=ver
         addr=f"[{ip}]:{port}" if ver==6 else f"{ip}:{port}"
-        print(f"{carrier} IPv{ver} | {addr}",flush=True)
+        print(f"\n【{carrier}】 {addr}",flush=True)
         if not route_exists(ip,port):
-            print("  本机无可用路由，跳过该目标",flush=True)
+            print("  跳过：本机无 IPv"+str(ver)+" 路由",flush=True)
             continue
         results={}
         for protocol in protocols:
-            prefix=protocol if protocol=="ICMP" else tcp_probe(ip,port)
+            prefix="ICMP" if protocol=="ICMP" else tcp_probe(ip,port)
             try:
                 d=run_nexttrace(ver,ip,port,helptext,protocol)
                 r=summarize(d,ip)
                 results[protocol]=r
                 status,verdict,lines,places,replied,total,details=r
-                print(f"  {prefix} | {status} | {replied}/{total} 跳有回应 | {verdict}",flush=True)
-                print("    线路："+" → ".join(lines)+"；位置："+" → ".join(places),flush=True)
                 if protocol=="TCP" and total==1 and replied==1:
-                    print("    TCP 仅一跳回应，可能存在本地代答，不能据此确认真实路径。",flush=True)
+                    print(f"  {prefix} | 单跳回应，不作线路依据",flush=True)
+                else:
+                    print(f"  {prefix} | {status} | {replied}/{total} 跳",flush=True)
                 if args.detail:
+                    print("    原始骨干："+verdict)
+                    print_path("原始线路",lines)
+                    print_path("原始位置",places)
                     print(*details,sep="\n",flush=True)
             except (RuntimeError,ValueError,OSError,subprocess.TimeoutExpired) as e:
                 results[protocol]=None
-                print(f"  {prefix} | 路由追踪失败：{e}",flush=True)
-        if len(protocols)==2:
-            print("  综合："+combined_verdict(results),flush=True)
-    print("注：探测点名称沿用面板；地理标注不保证实际机房。* 为该跳无回应，不是目标丢包；骨干标签不证明 GIA/GT 产品等级。")
+                print(f"  {prefix} | 追踪失败"+(f"：{e}" if args.detail else "（--detail 查看原因）"),flush=True)
+        route_summary(results)
+    print("\n注：… 表示未识别的跳或位置，并非丢包。线路不证明商业等级。",flush=True)
 
 def self_test():
     def hop(ip,asn,city):
@@ -277,7 +344,10 @@ def self_test():
     assert "观测结果不同" in combined_verdict({"ICMP":("到达目标","CN2"),"TCP":("到达目标","163")})
     assert "均观察到" in combined_verdict({"ICMP":("到达目标","CMI"),"TCP":("到达目标","CMI")})
     assert "没有充分" in combined_verdict({"ICMP":None,"TCP":("到达目标","中间骨干证据不足")})
-    print("Self-test: 13 checks passed")
+    assert compact_path(["私网","PCCW(AS3491)","*","*","CMI(AS58453)"])==["…","PCCW","…","CMI"]
+    assert compact_path(["中国 浙江省 宁波市","中国 浙江 宁波市","日本 东京都 东京","位置未知"],True)==["宁波","日本·东京","…"]
+    assert display_width("宁波 A")==6
+    print("Self-test: 16 checks passed")
 
 if __name__=="__main__":
     main()
